@@ -1,0 +1,3 @@
+- [x] Reproduce Desktop first-turn failure and verify the replacement account completes the stream.
+- [x] Verify explicit revocation on an account-bound request and ordinary HTTP 401 refresh behavior.
+- [x] Validate account routing and replay specifications.

@@ -942,6 +942,59 @@ async def test_stream_deactivated_workspace_scopes_exclusion_and_failover(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 502])
+@pytest.mark.parametrize("stored_item", [False, True])
+async def test_desktop_first_turn_revoked_token(async_client, monkeypatch, stored_item, status):
+    rejected = await _import_account(async_client, "acc_desktop_a", "desktop-a@example.test")
+    await _import_account(async_client, "acc_desktop_b", "desktop-b@example.test")
+    await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    created = await async_client.post(
+        "/api/api-keys/", json={"name": "desktop", "transportPolicyOverride": "always_http"}
+    )
+    headers = {"authorization": f"Bearer {created.json()['key']}", "session_id": "desktop-first-turn"}
+    seen = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen.append(account_id)
+        if account_id == "acc_desktop_a":
+            raise ProxyResponseError(
+                status, openai_error("token_revoked", "Revoked access token"), failure_phase="status"
+            )
+        yield _success_sse_event("resp_desktop_ok")
+
+    original_ensure = proxy_module.ProxyService._ensure_fresh_with_budget
+
+    async def ensure_fresh(self, account, **kwargs):
+        assert not kwargs.get("force"), "Explicit token revocation must not enter the ordinary 401 refresh path"
+        return await original_ensure(self, account, **kwargs)
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/codex_bodies/gpt56_lite_bundle.json"
+    payload = json.loads(fixture.read_text())
+    payload.pop("instructions")
+    payload["client_metadata"].update(originator="Codex Desktop", root_turn_id="root-first-turn")
+    if stored_item:
+        payload["input"].append({"type": "item_reference", "id": "msg_stored"})
+    response = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+    if stored_item:
+        assert "token_revoked" in response.text
+        assert seen == ["acc_desktop_a"]
+    else:
+        assert "response.completed" in response.text
+        assert "response.failed" not in response.text
+        assert seen == ["acc_desktop_a", "acc_desktop_b"]
+        second = await async_client.post("/backend-api/codex/responses", json=payload, headers=headers)
+        assert "response.completed" in second.text
+        assert seen == ["acc_desktop_a", "acc_desktop_b", "acc_desktop_b"]
+    async with SessionLocal() as session:
+        account = await session.get(Account, rejected)
+        assert account is not None
+        assert account.status == AccountStatus.REAUTH_REQUIRED
+        assert account.deactivation_reason == "Authentication access token revoked - re-login required"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("keyed", [False, True])
 async def test_revoked_native_http_session_continues_on_another_account(async_client, monkeypatch, keyed):
     await _import_account(async_client, "acc_native_a", "native-a@example.test")

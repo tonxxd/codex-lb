@@ -2966,23 +2966,25 @@ class _StreamingRetryMixin:
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         raise
                     rejected_error = _parse_openai_error(exc.payload)
-                    if (
-                        rejected_error is not None
-                        and rejected_error.code == "token_revoked"
-                        and not settlement.downstream_visible
-                        and attempt < max_attempts - 1
-                        and _recover_unanchored_replay(account.id)
-                    ):
-                        await _handle_or_defer_keyed_stream_health(
-                            account,
-                            _upstream_error_from_openai(rejected_error),
-                            "token_revoked",
-                            http_status=exc.status_code,
-                        )
-                        await _release_tracked_stream_lease(current_account_lease)
-                        current_account_lease = None
-                        last_transient_exc = exc
-                        continue
+                    token_revoked = rejected_error is not None and rejected_error.code == "token_revoked"
+                    if token_revoked:
+                        if not getattr(exc, _STREAM_HEALTH_RECORDED_ATTR, False):
+                            await _handle_or_defer_keyed_stream_health(
+                                account,
+                                _upstream_error_from_openai(rejected_error),
+                                "token_revoked",
+                                http_status=exc.status_code,
+                            )
+                            setattr(exc, _STREAM_HEALTH_RECORDED_ATTR, True)
+                        if (
+                            not settlement.downstream_visible
+                            and attempt < max_attempts - 1
+                            and _recover_unanchored_replay(account.id)
+                        ):
+                            await _release_tracked_stream_lease(current_account_lease)
+                            current_account_lease = None
+                            last_transient_exc = exc
+                            continue
                     if _facade()._is_proxy_budget_exhausted_error(exc):
                         await _settle_process_network_budget_exhaustion(account, settlement)
                         if preserve_native_failure_lifecycle:
@@ -3002,7 +3004,7 @@ class _StreamingRetryMixin:
                             raise
                         yield await _render_account_model_rejection(exc, account_id=account.id)
                         return
-                    if exc.status_code == 401:
+                    if exc.status_code == 401 and not token_revoked:
                         remaining_budget = proxy._remaining_budget_seconds(deadline)
                         if remaining_budget <= 0:
                             _facade().logger.warning(

@@ -285,10 +285,13 @@ def project_unanchored_account_neutral_replay(payload: Mapping[str, JsonValue]) 
         replay_payload["reasoning"] = {key: value for key, value in reasoning.items() if key != "context"}
     metadata = replay_payload.get("client_metadata")
     if isinstance(metadata, dict):
+        # Desktop identifies its client in originator. Only a textual label is telemetry.
+        if "originator" in metadata and not _is_nonblank_string(metadata["originator"]):
+            return None
         replay_payload["client_metadata"] = {
             key: value
             for key, value in metadata.items()
-            if key not in {"session_id", "thread_id", "turn_id", "root_turn_id"}
+            if key not in {"session_id", "thread_id", "turn_id", "root_turn_id", "originator"}
         }
     stream_options = replay_payload.get("stream_options")
     if stream_options is not None:
